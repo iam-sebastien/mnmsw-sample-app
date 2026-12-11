@@ -34,6 +34,14 @@ read-only root filesystem, mount an `emptyDir` at `/tmp` (gunicorn's heartbeat f
 
 ## Pipeline
 
-Gitleaks, SonarQube, Trivy (dependencies), tests with coverage, image build, Trivy (image), SBOM and Cosign signature,
-deploy to staging, OWASP ZAP, approval, promotion through Argo CD. The images are pushed to the registry in Nexus
-(`registry.lab.internal`). The stages are added one pull request at a time; see the roadmap in mnmsw-k8s.
+The `Jenkinsfile` is run by Jenkins on the homelab cluster (job `mnmsw-sample-app`, defined in
+[mnmsw-k8s](https://github.com/iam-sebastien/mnmsw-k8s)). Manual for now, one stage more per run (parameter `UP_TO`):
+
+1. **test**: unit tests with coverage (`coverage.xml` is archived).
+2. **build**: Kaniko builds the Dockerfile and pushes it to the registry in Nexus (`registry.lab.internal`), tagged
+   `<commit>-<build number>`. Without the registry credential it builds and does not push.
+3. **scan**: Trivy scans the pushed image by digest and writes its SBOM (CycloneDX). Report-only for now.
+4. **sign**: Cosign signs the image and attests the SBOM with a key held as a sealed secret, then verifies both.
+
+Still to come, one pull request each: Gitleaks, SonarQube and Trivy on the source; deploy to staging; OWASP ZAP;
+approval and promotion through Argo CD. See the roadmap in mnmsw-k8s for the order and the reasons.

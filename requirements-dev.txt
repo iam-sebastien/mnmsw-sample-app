@@ -1,2 +1,8 @@
-# Only the CI test step installs these (coverage report for SonarQube). Not in the image.
-coverage==7.18.0
+# Only the CI test step installs this (coverage, for the report SonarQube reads later). Not in the image.
+# Pinned by version AND hash like requirements.txt: the three wheels are the ones pip can pick for Python 3.13 on
+# the cluster's amd64 nodes (manylinux x86_64), an arm64 machine (manylinux aarch64), and the pure-Python fallback
+# (py3-none-any). To bump: take the new wheels' sha256 from the release page on PyPI.
+coverage==7.18.0 \
+    --hash=sha256:c81ae6c62807cca4aa5df15912f77c2c35584ed5f2b0273953f99789a98d6247 \
+    --hash=sha256:7a90f20668cc0a1aedef26d366a0116fed09cb60efcfd4c48effb0f80637cff6 \
+    --hash=sha256:b4f867fe47373534b6caed43cbe3882a0f14766aa272e448a1cfc78595538185
