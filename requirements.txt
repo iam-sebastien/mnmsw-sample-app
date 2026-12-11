@@ -1,0 +1,5 @@
+# Runtime dependencies, pinned by version AND hash: the image installs with `pip install --require-hashes`, so a moved
+# release or a tampered file cannot change what runs. gunicorn 27 has no dependencies of its own, so this is the whole
+# list. To bump: take the new wheel's sha256 from the release page on PyPI (the py3-none-any wheel).
+gunicorn==27.0.1 \
+    --hash=sha256:378b26b9a38adcf4592f28828233c1716acc55e833ea06bf48719782efaa0d10

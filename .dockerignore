@@ -1,0 +1,10 @@
+.git
+.gitignore
+.dockerignore
+tests
+**/__pycache__
+*.pyc
+.coverage
+coverage.xml
+requirements-dev.txt
+README.md

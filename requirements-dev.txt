@@ -1,0 +1,2 @@
+# Only the CI test step installs these (coverage report for SonarQube). Not in the image.
+coverage==7.18.0
