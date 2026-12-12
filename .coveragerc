@@ -1,0 +1,5 @@
+# coverage.py reads this file by itself. relative_files makes coverage.xml name files as `app/main.py`, relative to the
+# repository root, which is where SonarQube looks for them. Without it the report can carry absolute paths of the build
+# pod's workspace and SonarQube shows 0% coverage without saying why.
+[run]
+relative_files = True
