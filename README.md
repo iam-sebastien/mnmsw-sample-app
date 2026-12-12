@@ -47,8 +47,9 @@ Before the build, Gitleaks, Trivy and SonarQube check the source (parameter `SOU
 
 5. **deliver** (`UP_TO=deliver`): hands the signed image to a second job, `mnmsw-sample-app-deliver`, which runs
    `Jenkinsfile.deliver`: it checks the signature again, opens a pull request in mnmsw-k8s that deploys the image digest
-   to staging, waits until staging answers with the new version, scans it with OWASP ZAP, waits for a person to approve in
-   Jenkins, then opens the pull request for production. Merging those pull requests is what deploys (Argo CD), so the
-   cluster is never touched by the pipeline itself.
+   to dev, waits until dev answers with the new version, does the same for staging (which only takes the digest dev runs),
+   scans staging with OWASP ZAP, waits for a person to approve in Jenkins, then opens the pull request for production
+   (which only takes the digest staging runs). Merging those pull requests is what deploys (Argo CD), so the cluster is
+   never touched by the pipeline itself. `UP_TO` stops the delivery earlier: `dev`, `staging`, `zap`, `prod`.
 
 See the roadmap in mnmsw-k8s for the order and the reasons.
