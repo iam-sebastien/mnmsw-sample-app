@@ -4,19 +4,22 @@
 // repository's docs/roadmap.md.
 //
 //   Verify    Cosign checks the signature and the SBOM attestation again   a pod of its own (cosign)
-//   Staging   a pull request in mnmsw-k8s changes the staging digest;      a pod with the CI tools (git, curl)
+//   Dev       a pull request in mnmsw-k8s changes the dev digest;          a pod with the CI tools (git, curl)
 //             when a person merges it, Argo CD deploys; this job waits
 //             until the service answers with the new version
+//   Staging   the same, for staging: it only takes the digest dev runs
 //   ZAP       OWASP ZAP baseline scan of the service in staging            a pod with ZAP, on ONE labelled node
 //   Approve   a person approves in THIS page (the job pauses, no pod)
 //   Prod      a pull request changes the production digest; same wait
 //
 // Nothing here touches the cluster directly: the only thing this job changes is git, through pull requests that a person
 // merges. The merge is what deploys, so git holds the history, the rollback (put the old digest back) and who approved.
-// A second, separate approval (the one in this page) sits between staging and production, after the ZAP report.
+// A second, separate approval (the one in this page) sits between staging and production, after the ZAP report. A build
+// travels dev, then staging, then prod, and each only takes the digest the one before it runs (promote-image.sh enforces it).
 //
 // Started by mnmsw-sample-app with UP_TO=deliver, or by hand ("Build with Parameters") with the IMAGE_REF and IMAGE_TAG of a
-// finished build. UP_TO stops it earlier: staging (verify, staging pull request, wait), zap (also scan), prod (everything).
+// finished build. UP_TO stops it earlier: dev (verify, dev pull request, wait), staging (also staging), zap (also scan), prod
+// (everything).
 //
 // Three Secrets in the `ci` namespace, all REQUIRED here (unlike the build pipeline, a delivery that cannot verify or
 // cannot open its pull request stops with a message instead of skipping):
@@ -45,10 +48,10 @@
 // repository only its owner merges to, the same trust as the manifests this job proposes to deploy.
 // Images are pinned by tag AND digest. Every container runs as uid 1000 with no privileges and states requests and limits.
 
-// How far this run goes. A run that Jenkins starts before it knows the parameter gets the default: staging.
+// How far this run goes. A run that Jenkins starts before it knows the parameter gets the default: dev, the first and safest.
 def reaches(String stageName) {
-  def order = ['staging': 1, 'zap': 2, 'prod': 3]
-  return order[params.UP_TO ?: 'staging'] >= order[stageName]
+  def order = ['dev': 1, 'staging': 2, 'zap': 3, 'prod': 4]
+  return order[params.UP_TO ?: 'dev'] >= order[stageName]
 }
 
 // The pod for the stages that talk to git and to the cluster's services. It sleeps for five hours because the stages that
@@ -102,12 +105,12 @@ pipeline {
            description: 'The image to deliver, by DIGEST: registry.lab.internal/mnmsw-sample-app@sha256:<64 hex characters>. Filled in by the build job.')
     string(name: 'IMAGE_TAG', defaultValue: '',
            description: 'The tag that build gave the image, <12 hex>-<build number>. The running service reports it as its version, which is how this job knows the new image is the one answering.')
-    choice(name: 'UP_TO', choices: ['staging', 'zap', 'prod'],
+    choice(name: 'UP_TO', choices: ['dev', 'staging', 'zap', 'prod'],
            description: 'The last part to run. The first time, go one part at a time: the ZAP pod pulls a 1 GiB image onto the node labelled lab.internal/zap-ready, with the control plane calm.')
   }
 
   options {
-    // Two pull requests and one approval are people's time. Each wait has its own limit (WAIT_MINUTES, the approval's 24 h).
+    // Three pull requests and one approval are people's time. Each wait has its own limit (WAIT_MINUTES, the approval's 24 h).
     timeout(time: 36, unit: 'HOURS')
     disableConcurrentBuilds()
     buildDiscarder(logRotator(numToKeepStr: '20'))
@@ -117,6 +120,7 @@ pipeline {
 
   environment {
     K8S_REPO     = 'https://github.com/iam-sebastien/mnmsw-k8s.git'
+    DEV_URL      = 'http://mnmsw-sample-app.app-dev.svc.cluster.local:8080/'
     STAGING_URL  = 'http://mnmsw-sample-app.app-staging.svc.cluster.local:8080/'
     PROD_URL     = 'http://mnmsw-sample-app.app-prod.svc.cluster.local:8080/'
     // How long to wait for a person to merge a pull request and for Argo CD to roll it out.
@@ -217,6 +221,59 @@ spec:
       }
     }
 
+    stage('Dev') {
+      when {
+        beforeAgent true
+        expression { reaches('dev') }
+      }
+      agent { kubernetes { yaml toolsPod() } }
+      stages {
+        stage('Open the pull request for dev') {
+          steps {
+            container('tools') {
+              script {
+                sh 'git clone --quiet --depth 1 --branch main "$K8S_REPO" k8s'
+                // Exit 10 = dev already runs this digest: nothing to propose. No -x: the script handles a token.
+                def rc = sh(returnStatus: true, script: '''#!/bin/sh
+                  test -r /run/github-app/private-key.pem || { echo "REFUSED: no Secret ci/github-app. See scripts/seal-github-app.sh in mnmsw-k8s."; exit 1; }
+                  TOKEN="$PWD/github-token"
+                  ./k8s/scripts/github-app-token.sh --app-dir /run/github-app --out "$TOKEN" || exit 1
+                  cd k8s
+                  ./scripts/promote-image.sh --env dev --digest "$IMAGE_DIGEST" --version "$IMAGE_TAG" --open-pr --token-file "$TOKEN" --build-url "$BUILD_URL" > ../promote.out 2>&1
+                  rc=$?
+                  cat ../promote.out
+                  rm -f "$TOKEN"
+                  exit $rc
+                ''')
+                if (rc == 0) {
+                  env.DEV_PR = sh(returnStdout: true, script: "sed -n 's/^PR_NUMBER=//p' promote.out").trim()
+                  echo "Pull request #${env.DEV_PR} for dev is open. Merge it to deploy."
+                } else if (rc == 10) {
+                  env.DEV_PR = ''
+                  echo 'Dev already runs this digest: no pull request needed.'
+                } else {
+                  error("The pull request step failed with exit code ${rc} (the log above says which part).")
+                }
+              }
+            }
+          }
+        }
+        stage('Wait for dev to run it') {
+          steps {
+            container('tools') {
+              sh '''#!/bin/sh
+                if [ -n "$DEV_PR" ]; then
+                  ./k8s/scripts/wait-for-promotion.sh --url "$DEV_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES" --pr "$DEV_PR" --app-dir /run/github-app
+                else
+                  ./k8s/scripts/wait-for-promotion.sh --url "$DEV_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES"
+                fi
+              '''
+            }
+          }
+        }
+      }
+    }
+
     stage('Staging') {
       when {
         beforeAgent true
@@ -230,6 +287,7 @@ spec:
               script {
                 sh 'git clone --quiet --depth 1 --branch main "$K8S_REPO" k8s'
                 // Exit 10 = staging already runs this digest: nothing to propose. No -x: the script handles a token.
+                // promote-image.sh itself refuses a digest that dev does not run (exit 4): dev was merged and rolled out above.
                 def rc = sh(returnStatus: true, script: '''#!/bin/sh
                   test -r /run/github-app/private-key.pem || { echo "REFUSED: no Secret ci/github-app. See scripts/seal-github-app.sh in mnmsw-k8s."; exit 1; }
                   TOKEN="$PWD/github-token"
