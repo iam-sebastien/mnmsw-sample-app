@@ -2,14 +2,23 @@
 // platform/jenkins/values.yaml of https://github.com/iam-sebastien/mnmsw-k8s). It is step 2 of the DevSecOps pipeline
 // in that repository's docs/roadmap.md:
 //
+//   Source      Gitleaks: secrets anywhere in the git history    ci-tools              (cached on 2 nodes)
+//   Source      Trivy: vulnerable dependencies, misconfigured     Trivy                 (big)
+//               Dockerfile, dependency licences
 //   Test        unit tests with coverage                         python image          (small)
+//   Source      SonarQube: static analysis of the code, with     sonar-scanner         (~400 MB)
+//               the coverage the tests just wrote (so it runs
+//               AFTER the tests, not before them)
 //   Build       build the Dockerfile and push it to Nexus        Kaniko                (25 MB)
 //   Scan        Trivy on the pushed image, and its SBOM          Trivy                 (big)
 //   Sign        Cosign signs the image, attests the SBOM, and    Cosign                (small)
 //               checks both again
 //
-// Still to come (own pull requests): Gitleaks, SonarQube and Trivy on this source tree; deploy to staging;
-// OWASP ZAP; approval and promotion through Argo CD.
+// Still to come (own pull requests): deploy to staging; OWASP ZAP; approval and promotion through Argo CD.
+//
+// The source checks run on EVERY run unless the parameter SOURCE_CHECKS narrows them (none, one tool, or all, which is
+// the default). Gitleaks fails the run on any finding. Trivy and SonarQube are REPORT-ONLY for now, like the image
+// scan, until somebody has read what they say about this code. SonarQube needs its own optional Secret (below).
 //
 // MANUAL for now, in steps. The 7 cluster nodes share one HDD, and pulling a big image is what stalled the control
 // plane during the Phase 3 rollout, so each tool image is introduced alone: run UP_TO=test, then build, then scan,
@@ -21,6 +30,8 @@
 //   registry-push  a Docker config.json for registry.lab.internal      scripts/seal-registry-push.sh in mnmsw-k8s
 //                  without it the Build stage builds the image but does NOT push it, and Scan and Sign do not run
 //   cosign-key     cosign.key + its password + cosign.pub               scripts/seal-cosign-key.sh in mnmsw-k8s
+//   sonarqube-scanner-mnmsw-sample-app   a SonarQube Project Analysis Token for the project `mnmsw-sample-app`
+//                  without it the SonarQube stage says it skipped       scripts/seal-sonarqube-scanner.sh --project mnmsw-sample-app
 //
 // REPORT-ONLY for now: Trivy exits 0 whatever it finds (TRIVY_EXIT_CODE), because nobody has seen what it says
 // about this image yet. After the first findings are read, set it to 1 (with a .trivyignore for what is accepted),
@@ -49,12 +60,21 @@ def reaches(String stageName) {
   return order[params.UP_TO ?: 'test'] >= order[stageName]
 }
 
+// Which source checks run: SOURCE_CHECKS is all (default), none, or the name of one. A run that Jenkins starts before
+// it knows the parameter gets the default: all.
+def wants(String check) {
+  def chosen = params.SOURCE_CHECKS ?: 'all'
+  return chosen == 'all' || chosen == check
+}
+
 pipeline {
   agent none
 
   parameters {
     choice(name: 'UP_TO', choices: ['test', 'build', 'scan', 'sign'],
            description: 'The last stage to run. Each stage after test starts a pod with its own tool image: run them one at a time the first time, with the control plane calm in between.')
+    choice(name: 'SOURCE_CHECKS', choices: ['all', 'gitleaks', 'trivy', 'sonarqube', 'none'],
+           description: 'Which checks of the source code run before the image is built. Trivy and SonarQube each start a pod with a big image of their own: if the control plane is not calm, run them one at a time.')
   }
 
   options {
@@ -71,6 +91,122 @@ pipeline {
   }
 
   stages {
+    stage('Source: secrets in the git history (Gitleaks)') {
+      when {
+        beforeAgent true
+        expression { wants('gitleaks') }
+      }
+      agent {
+        kubernetes {
+          yaml '''
+apiVersion: v1
+kind: Pod
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: jnlp
+      image: docker.io/jenkins/inbound-agent:3396.ve02b_5cde31b_2-5-jdk25
+      resources:
+        requests: { cpu: 100m, memory: 256Mi }
+        limits: { cpu: 500m, memory: 512Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+    - name: tools
+      image: ghcr.io/iam-sebastien/ci-tools:1.34.13-c7807ded6a47
+      command: ["sleep"]
+      args: ["infinity"]
+      resources:
+        requests: { cpu: 250m, memory: 512Mi }
+        limits: { cpu: "1", memory: 1Gi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+'''
+        }
+      }
+      steps {
+        checkout scm
+        container('tools') {
+          // The whole history, not only this commit: a secret removed in a later commit is still in the history. The
+          // finding is redacted in the log. Unlike the two scanners below this one FAILS the run: there is no
+          // acceptable secret to leave in a repository. The same image runs the same check on mnmsw-k8s.
+          sh 'gitleaks git --verbose --redact --no-banner .'
+        }
+      }
+    }
+
+    stage('Source: dependencies, Dockerfile, licences (Trivy)') {
+      when {
+        beforeAgent true
+        expression { wants('trivy') }
+      }
+      agent {
+        kubernetes {
+          yaml '''
+apiVersion: v1
+kind: Pod
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile: { type: RuntimeDefault }
+  volumes:
+    - name: tmp
+      emptyDir: {}
+  containers:
+    - name: jnlp
+      image: docker.io/jenkins/inbound-agent:3396.ve02b_5cde31b_2-5-jdk25
+      resources:
+        requests: { cpu: 100m, memory: 256Mi }
+        limits: { cpu: 500m, memory: 512Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+    - name: trivy
+      image: ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+      command: ["sleep"]
+      args: ["3600"]
+      env:
+        - { name: HOME, value: /tmp }
+        - { name: TRIVY_CACHE_DIR, value: /tmp/trivy-cache }
+      resources:
+        requests: { cpu: 250m, memory: 512Mi }
+        limits: { cpu: "1", memory: 2Gi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: tmp, mountPath: /tmp }
+'''
+        }
+      }
+      steps {
+        checkout scm
+        container('trivy') {
+          // vuln: the pinned dependencies with a known fix. misconfig: the Dockerfile. license: the licences of those
+          // dependencies. Secrets are Gitleaks' job (the stage before), so the secret scanner is off. This is the same
+          // image and flags as the repository scan in mnmsw-k8s (Jenkinsfile.security), so it is pulled once for both.
+          sh '''
+            trivy --version
+            trivy fs --no-progress \
+              --scanners vuln,misconfig,license \
+              --severity HIGH,CRITICAL --ignore-unfixed \
+              --skip-dirs .git \
+              --exit-code "$TRIVY_EXIT_CODE" \
+              .
+          '''
+        }
+      }
+    }
+
     stage('Test') {
       agent {
         kubernetes {
@@ -131,6 +267,86 @@ spec:
           '''
         }
         archiveArtifacts artifacts: 'coverage.xml', allowEmptyArchive: true
+        // The SonarQube stage runs in another pod and needs this file.
+        stash name: 'coverage', includes: 'coverage.xml', allowEmpty: true
+      }
+    }
+
+    stage('Source: static analysis (SonarQube)') {
+      when {
+        beforeAgent true
+        expression { wants('sonarqube') }
+      }
+      agent {
+        kubernetes {
+          yaml '''
+apiVersion: v1
+kind: Pod
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile: { type: RuntimeDefault }
+  volumes:
+    - name: tmp
+      emptyDir: {}
+    - name: sonarqube-scanner
+      secret:
+        secretName: sonarqube-scanner-mnmsw-sample-app
+        optional: true
+        defaultMode: 0440
+  containers:
+    - name: jnlp
+      image: docker.io/jenkins/inbound-agent:3396.ve02b_5cde31b_2-5-jdk25
+      resources:
+        requests: { cpu: 100m, memory: 256Mi }
+        limits: { cpu: 500m, memory: 512Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+    - name: sonar
+      image: docker.io/sonarsource/sonar-scanner-cli:12.5.0.4351_8.5.0@sha256:8bb84373f00346f9a579adb7ccb2999f8cd050ab7167fa9ae08a16069de03c84
+      command: ["sleep"]
+      args: ["3600"]
+      env:
+        - { name: HOME, value: /tmp }
+        - { name: SONAR_USER_HOME, value: /tmp/.sonar }
+        - { name: SONAR_HOST_URL, value: "http://sonarqube-sonarqube.sonarqube.svc.cluster.local:9000" }
+        - { name: SONAR_SCANNER_JAVA_OPTS, value: "-Xmx1g" }
+      resources:
+        requests: { cpu: 250m, memory: 768Mi }
+        limits: { cpu: "1", memory: 2Gi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: tmp, mountPath: /tmp }
+        - { name: sonarqube-scanner, mountPath: /run/sonarqube-scanner, readOnly: true }
+'''
+        }
+      }
+      steps {
+        checkout scm
+        // The coverage report the Test stage wrote (a different pod, so it was stashed there).
+        unstash 'coverage'
+        container('sonar') {
+          script {
+            // The token is the Secret `sonarqube-scanner-mnmsw-sample-app`, OPTIONAL like the others: until it exists
+            // this stage says it skips. A SonarQube Project Analysis Token is bound to ONE project, which is why this
+            // app has its own and not the one of mnmsw-k8s. No -x in the shebang: the shell would print the token.
+            if (sh(returnStatus: true, script: 'test -r /run/sonarqube-scanner/token') == 0) {
+              sh '''#!/bin/sh -e
+                SONAR_TOKEN="$(cat /run/sonarqube-scanner/token)"
+                export SONAR_TOKEN
+                sonar-scanner -Dsonar.projectBaseDir="$PWD"
+              '''
+            } else {
+              echo 'SKIPPED: no Secret ci/sonarqube-scanner-mnmsw-sample-app, so nothing is analysed. See scripts/seal-sonarqube-scanner.sh --project mnmsw-sample-app in mnmsw-k8s.'
+            }
+          }
+        }
       }
     }
 
