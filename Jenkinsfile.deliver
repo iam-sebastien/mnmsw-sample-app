@@ -1,0 +1,412 @@
+// DELIVERY of mnmsw-sample-app, run by the in-cluster Jenkins as the job `mnmsw-sample-app-deliver` (defined as code in
+// platform/jenkins/values.yaml of https://github.com/iam-sebastien/mnmsw-k8s). It starts where the build pipeline
+// (Jenkinsfile) ends: with ONE signed image, named by its digest. Steps 3 and 4 of the DevSecOps order in that
+// repository's docs/roadmap.md.
+//
+//   Verify    Cosign checks the signature and the SBOM attestation again   a pod of its own (cosign)
+//   Staging   a pull request in mnmsw-k8s changes the staging digest;      a pod with the CI tools (git, curl)
+//             when a person merges it, Argo CD deploys; this job waits
+//             until the service answers with the new version
+//   ZAP       OWASP ZAP baseline scan of the service in staging            a pod with ZAP, on ONE labelled node
+//   Approve   a person approves in THIS page (the job pauses, no pod)
+//   Prod      a pull request changes the production digest; same wait
+//
+// Nothing here touches the cluster directly: the only thing this job changes is git, through pull requests that a person
+// merges. The merge is what deploys, so git holds the history, the rollback (put the old digest back) and who approved.
+// A second, separate approval (the one in this page) sits between staging and production, after the ZAP report.
+//
+// Started by mnmsw-sample-app with UP_TO=deliver, or by hand ("Build with Parameters") with the IMAGE_REF and IMAGE_TAG of a
+// finished build. UP_TO stops it earlier: staging (verify, staging pull request, wait), zap (also scan), prod (everything).
+//
+// Three Secrets in the `ci` namespace, all REQUIRED here (unlike the build pipeline, a delivery that cannot verify or
+// cannot open its pull request stops with a message instead of skipping):
+//   cosign-key       only its PUBLIC key is mounted                scripts/seal-cosign-key.sh in mnmsw-k8s
+//   registry-push    to read the image's signature from Nexus      scripts/seal-registry-push.sh in mnmsw-k8s
+//   github-app       the credentials of a GitHub App installed on   scripts/seal-github-app.sh in mnmsw-k8s
+//                    mnmsw-k8s only: App ID, installation ID, key
+//
+// WHO OPENS THE PULL REQUESTS: a GitHub App, `<name>[bot]`, not a personal token. A personal token acts as its owner, the
+// repository's administrator, so no branch protection could tell this pipeline from the owner. The App is not an
+// administrator: it cannot bypass the protection of `main`, and it cannot approve a pull request it opened. The pod trades the
+// App's private key for an installation token that lives one hour (scripts/github-app-token.sh) just before it needs it.
+//
+// WHAT THE SCAN IS: zap-baseline.py, ZAP's passive scan. It spiders the service and looks at every response; it sends no
+// attacks, so it is safe to run against a shared environment. This service has no links to follow, so the spider sees
+// "/" and little else: the baseline here checks response headers and similar, not the API's logic. Following the service's
+// routes (an OpenAPI file and zap-api-scan.py) is the next step. ZAP reaches the service by its Kubernetes Service name over
+// plain HTTP, inside the cluster: it does not test Traefik's TLS (the private CA would also have to be imported into ZAP's
+// Java keystore). A scan with warnings makes the build UNSTABLE (yellow), not failed: it shows in the approval question.
+//
+// THE ZAP IMAGE IS BIG: about 1 GiB compressed on the wire. A pull that size on the nodes' shared HDD is what stalled the
+// control plane before, so the pod only runs on the node labelled lab.internal/zap-ready=true (the image is pulled ONCE,
+// there), and the first pull is done alone, with the control plane calm. Without the label the pod waits (Pending).
+//
+// The scripts it runs (promote-image.sh, wait-for-promotion.sh) come from a fresh clone of mnmsw-k8s `main`, a public
+// repository only its owner merges to, the same trust as the manifests this job proposes to deploy.
+// Images are pinned by tag AND digest. Every container runs as uid 1000 with no privileges and states requests and limits.
+
+// How far this run goes. A run that Jenkins starts before it knows the parameter gets the default: staging.
+def reaches(String stageName) {
+  def order = ['staging': 1, 'zap': 2, 'prod': 3]
+  return order[params.UP_TO ?: 'staging'] >= order[stageName]
+}
+
+// The pod for the stages that talk to git and to the cluster's services. It sleeps for five hours because the stages that
+// wait for people (the pull request merge, up to WAIT_MINUTES) run inside it.
+def toolsPod() {
+  return '''
+apiVersion: v1
+kind: Pod
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile: { type: RuntimeDefault }
+  volumes:
+    - name: github-app
+      secret:
+        secretName: github-app
+        optional: true
+        defaultMode: 0440
+  containers:
+    - name: jnlp
+      image: docker.io/jenkins/inbound-agent:3396.ve02b_5cde31b_2-5-jdk25
+      resources:
+        requests: { cpu: 100m, memory: 256Mi }
+        limits: { cpu: 500m, memory: 512Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+    - name: tools
+      image: ghcr.io/iam-sebastien/ci-tools:1.34.13-c7807ded6a47
+      command: ["sleep"]
+      args: ["18000"]
+      resources:
+        requests: { cpu: 50m, memory: 128Mi }
+        limits: { cpu: 500m, memory: 512Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: github-app, mountPath: /run/github-app, readOnly: true }
+'''
+}
+
+pipeline {
+  agent none
+
+  parameters {
+    string(name: 'IMAGE_REF', defaultValue: '',
+           description: 'The image to deliver, by DIGEST: registry.lab.internal/mnmsw-sample-app@sha256:<64 hex characters>. Filled in by the build job.')
+    string(name: 'IMAGE_TAG', defaultValue: '',
+           description: 'The tag that build gave the image, <12 hex>-<build number>. The running service reports it as its version, which is how this job knows the new image is the one answering.')
+    choice(name: 'UP_TO', choices: ['staging', 'zap', 'prod'],
+           description: 'The last part to run. The first time, go one part at a time: the ZAP pod pulls a 1 GiB image onto the node labelled lab.internal/zap-ready, with the control plane calm.')
+  }
+
+  options {
+    // Two pull requests and one approval are people's time. Each wait has its own limit (WAIT_MINUTES, the approval's 24 h).
+    timeout(time: 36, unit: 'HOURS')
+    disableConcurrentBuilds()
+    buildDiscarder(logRotator(numToKeepStr: '20'))
+    // Nothing here needs the sample app's source: the stages use the image digest and a clone of mnmsw-k8s.
+    skipDefaultCheckout(true)
+  }
+
+  environment {
+    K8S_REPO     = 'https://github.com/iam-sebastien/mnmsw-k8s.git'
+    STAGING_URL  = 'http://mnmsw-sample-app.app-staging.svc.cluster.local:8080/'
+    PROD_URL     = 'http://mnmsw-sample-app.app-prod.svc.cluster.local:8080/'
+    // How long to wait for a person to merge a pull request and for Argo CD to roll it out.
+    WAIT_MINUTES = '240'
+  }
+
+  stages {
+    stage('Check the request') {
+      steps {
+        script {
+          // Both values reach shell scripts later; only exactly these shapes get that far.
+          if (!((params.IMAGE_REF ?: '') ==~ 'registry\\.lab\\.internal/mnmsw-sample-app@sha256:[0-9a-f]{64}')) {
+            error('IMAGE_REF must be registry.lab.internal/mnmsw-sample-app@sha256:<64 hex characters> (the build job prints it as "Pushed ...").')
+          }
+          if (!((params.IMAGE_TAG ?: '') ==~ '[0-9a-f]{12}-[0-9]+')) {
+            error('IMAGE_TAG must be <12 hex characters>-<build number> (the tag the build gave the image).')
+          }
+          env.IMAGE_DIGEST = params.IMAGE_REF.substring(params.IMAGE_REF.indexOf('@') + 1)
+          currentBuild.description = params.IMAGE_TAG
+        }
+      }
+    }
+
+    stage('Verify the signature (Cosign)') {
+      agent {
+        kubernetes {
+          yaml '''
+apiVersion: v1
+kind: Pod
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile: { type: RuntimeDefault }
+  volumes:
+    - name: tmp
+      emptyDir: {}
+    - name: lab-ca
+      configMap:
+        name: lab-ca
+    - name: registry-push
+      secret:
+        secretName: registry-push
+        optional: true
+        defaultMode: 0440
+    # Only the PUBLIC key is projected into this pod: verifying needs nothing else.
+    - name: cosign-key
+      secret:
+        secretName: cosign-key
+        optional: true
+        defaultMode: 0440
+        items:
+          - { key: cosign.pub, path: cosign.pub }
+  containers:
+    - name: jnlp
+      image: docker.io/jenkins/inbound-agent:3396.ve02b_5cde31b_2-5-jdk25
+      resources:
+        requests: { cpu: 100m, memory: 256Mi }
+        limits: { cpu: 500m, memory: 512Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+    - name: cosign
+      image: ghcr.io/sigstore/cosign/cosign:v3.1.6-dev@sha256:92c6e36fa840ec72f6c54a2c064a9de5c64fd6f489ce7eaa04641c8ee84cca58
+      command: ["sleep"]
+      args: ["3600"]
+      env:
+        - { name: HOME, value: /tmp }
+        - { name: DOCKER_CONFIG, value: /run/registry-push }
+        - { name: SSL_CERT_DIR, value: /etc/lab-ca }
+      resources:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { cpu: 250m, memory: 256Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: tmp, mountPath: /tmp }
+        - { name: lab-ca, mountPath: /etc/lab-ca/ca.crt, subPath: ca.crt, readOnly: true }
+        - { name: registry-push, mountPath: /run/registry-push, readOnly: true }
+        - { name: cosign-key, mountPath: /run/cosign-key, readOnly: true }
+'''
+        }
+      }
+      steps {
+        container('cosign') {
+          // The build job may have skipped signing (no key yet): an image that is not signed does not get delivered.
+          sh '''#!/bin/sh -e
+            test -r /run/cosign-key/cosign.pub || { echo "REFUSED: no public key (Secret ci/cosign-key), so the signature cannot be checked. See scripts/seal-cosign-key.sh in mnmsw-k8s."; exit 1; }
+            test -r /run/registry-push/config.json || { echo "REFUSED: no Secret ci/registry-push, so the image cannot be read from the registry. See scripts/seal-registry-push.sh in mnmsw-k8s."; exit 1; }
+            cosign verify --key /run/cosign-key/cosign.pub --insecure-ignore-tlog=true "$IMAGE_REF" > /dev/null
+            cosign verify-attestation --key /run/cosign-key/cosign.pub --type cyclonedx --insecure-ignore-tlog=true "$IMAGE_REF" > /dev/null
+            echo "VERIFIED: signature and SBOM attestation of $IMAGE_REF"
+          '''
+        }
+      }
+    }
+
+    stage('Staging') {
+      when {
+        beforeAgent true
+        expression { reaches('staging') }
+      }
+      agent { kubernetes { yaml toolsPod() } }
+      stages {
+        stage('Open the pull request for staging') {
+          steps {
+            container('tools') {
+              script {
+                sh 'git clone --quiet --depth 1 --branch main "$K8S_REPO" k8s'
+                // Exit 10 = staging already runs this digest: nothing to propose. No -x: the script handles a token.
+                def rc = sh(returnStatus: true, script: '''#!/bin/sh
+                  test -r /run/github-app/private-key.pem || { echo "REFUSED: no Secret ci/github-app. See scripts/seal-github-app.sh in mnmsw-k8s."; exit 1; }
+                  TOKEN="$PWD/github-token"
+                  ./k8s/scripts/github-app-token.sh --app-dir /run/github-app --out "$TOKEN" || exit 1
+                  cd k8s
+                  ./scripts/promote-image.sh --env staging --digest "$IMAGE_DIGEST" --version "$IMAGE_TAG" --open-pr --token-file "$TOKEN" --build-url "$BUILD_URL" > ../promote.out 2>&1
+                  rc=$?
+                  cat ../promote.out
+                  rm -f "$TOKEN"
+                  exit $rc
+                ''')
+                if (rc == 0) {
+                  env.STAGING_PR = sh(returnStdout: true, script: "sed -n 's/^PR_NUMBER=//p' promote.out").trim()
+                  echo "Pull request #${env.STAGING_PR} for staging is open. Merge it to deploy."
+                } else if (rc == 10) {
+                  env.STAGING_PR = ''
+                  echo 'Staging already runs this digest: no pull request needed.'
+                } else {
+                  error("The pull request step failed with exit code ${rc} (the log above says which part).")
+                }
+              }
+            }
+          }
+        }
+        stage('Wait for staging to run it') {
+          steps {
+            container('tools') {
+              sh '''#!/bin/sh
+                if [ -n "$STAGING_PR" ]; then
+                  ./k8s/scripts/wait-for-promotion.sh --url "$STAGING_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES" --pr "$STAGING_PR" --app-dir /run/github-app
+                else
+                  ./k8s/scripts/wait-for-promotion.sh --url "$STAGING_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES"
+                fi
+              '''
+            }
+          }
+        }
+      }
+    }
+
+    stage('OWASP ZAP baseline scan of staging') {
+      when {
+        beforeAgent true
+        expression { reaches('zap') }
+      }
+      agent {
+        kubernetes {
+          yaml '''
+apiVersion: v1
+kind: Pod
+spec:
+  # The ZAP image is ~1 GiB: it is pulled onto ONE node, the one labelled for it (see the header).
+  nodeSelector:
+    lab.internal/zap-ready: "true"
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile: { type: RuntimeDefault }
+  volumes:
+    # zap-baseline.py reads and writes its files in /zap/wrk.
+    - name: zap-wrk
+      emptyDir: {}
+  containers:
+    - name: jnlp
+      image: docker.io/jenkins/inbound-agent:3396.ve02b_5cde31b_2-5-jdk25
+      resources:
+        requests: { cpu: 100m, memory: 256Mi }
+        limits: { cpu: 500m, memory: 512Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+    - name: zap
+      image: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+      command: ["sleep"]
+      args: ["3600"]
+      # ZAP sizes its Java heap at a quarter of the memory limit unless told (-Xmx below).
+      resources:
+        requests: { cpu: 250m, memory: 1Gi }
+        limits: { cpu: "1", memory: 2Gi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: zap-wrk, mountPath: /zap/wrk }
+'''
+        }
+      }
+      steps {
+        container('zap') {
+          script {
+            // Exit codes of zap-baseline.py: 0 clean, 1 at least one FAIL (none is configured, so none can happen yet),
+            // 2 warnings only, 3 the scan itself failed. The reports are copied out of /zap/wrk before the exit.
+            def rc = sh(returnStatus: true, script: '''#!/bin/sh
+              zap-baseline.py -t "$STAGING_URL" -m 2 -r zap-report.html -w zap-report.md -J zap-report.json -z "-Xmx1g"
+              rc=$?
+              cp /zap/wrk/zap-report.* "$WORKSPACE"/ 2>/dev/null
+              exit $rc
+            ''')
+            archiveArtifacts artifacts: 'zap-report.*', allowEmptyArchive: true
+            if (rc == 2) {
+              unstable('ZAP reported warnings: read zap-report.html (a build artifact) before approving.')
+            } else if (rc != 0) {
+              error("The ZAP baseline scan failed with exit code ${rc}.")
+            }
+          }
+        }
+      }
+    }
+
+    stage('Approve the promotion to production') {
+      when { expression { reaches('prod') } }
+      steps {
+        script {
+          // The job pauses here on the controller, with no pod. Whoever clicks is recorded in the build's audit trail.
+          def who = ''
+          timeout(time: 24, unit: 'HOURS') {
+            who = input(message: "Promote ${params.IMAGE_TAG} to PRODUCTION? It runs in staging and the ZAP scan ended ${currentBuild.currentResult}. Read the report (artifact zap-report.html) first.",
+                        ok: 'Open the production pull request', submitterParameter: 'APPROVER')
+          }
+          currentBuild.description = "${params.IMAGE_TAG}, approved by ${who}"
+        }
+      }
+    }
+
+    stage('Production') {
+      when {
+        beforeAgent true
+        expression { reaches('prod') }
+      }
+      agent { kubernetes { yaml toolsPod() } }
+      stages {
+        stage('Open the pull request for production') {
+          steps {
+            container('tools') {
+              script {
+                sh 'git clone --quiet --depth 1 --branch main "$K8S_REPO" k8s'
+                // promote-image.sh itself refuses a digest that staging does not run (exit 4).
+                def rc = sh(returnStatus: true, script: '''#!/bin/sh
+                  test -r /run/github-app/private-key.pem || { echo "REFUSED: no Secret ci/github-app. See scripts/seal-github-app.sh in mnmsw-k8s."; exit 1; }
+                  TOKEN="$PWD/github-token"
+                  ./k8s/scripts/github-app-token.sh --app-dir /run/github-app --out "$TOKEN" || exit 1
+                  cd k8s
+                  ./scripts/promote-image.sh --env prod --digest "$IMAGE_DIGEST" --version "$IMAGE_TAG" --open-pr --token-file "$TOKEN" --build-url "$BUILD_URL" --note "Approved in the Jenkins job after the ZAP scan of staging." > ../promote.out 2>&1
+                  rc=$?
+                  cat ../promote.out
+                  rm -f "$TOKEN"
+                  exit $rc
+                ''')
+                if (rc == 0) {
+                  env.PROD_PR = sh(returnStdout: true, script: "sed -n 's/^PR_NUMBER=//p' promote.out").trim()
+                  echo "Pull request #${env.PROD_PR} for production is open. Merge it to deploy."
+                } else if (rc == 10) {
+                  env.PROD_PR = ''
+                  echo 'Production already runs this digest: no pull request needed.'
+                } else {
+                  error("The pull request step failed with exit code ${rc} (the log above says which part).")
+                }
+              }
+            }
+          }
+        }
+        stage('Wait for production to run it') {
+          steps {
+            container('tools') {
+              sh '''#!/bin/sh
+                if [ -n "$PROD_PR" ]; then
+                  ./k8s/scripts/wait-for-promotion.sh --url "$PROD_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES" --pr "$PROD_PR" --app-dir /run/github-app
+                else
+                  ./k8s/scripts/wait-for-promotion.sh --url "$PROD_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES"
+                fi
+              '''
+            }
+          }
+        }
+      }
+    }
+  }
+}

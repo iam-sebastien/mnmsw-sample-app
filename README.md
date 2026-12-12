@@ -43,5 +43,12 @@ The `Jenkinsfile` is run by Jenkins on the homelab cluster (job `mnmsw-sample-ap
 3. **scan**: Trivy scans the pushed image by digest and writes its SBOM (CycloneDX). Report-only for now.
 4. **sign**: Cosign signs the image and attests the SBOM with a key held as a sealed secret, then verifies both.
 
-Still to come, one pull request each: Gitleaks, SonarQube and Trivy on the source; deploy to staging; OWASP ZAP;
-approval and promotion through Argo CD. See the roadmap in mnmsw-k8s for the order and the reasons.
+Before the build, Gitleaks, Trivy and SonarQube check the source (parameter `SOURCE_CHECKS`).
+
+5. **deliver** (`UP_TO=deliver`): hands the signed image to a second job, `mnmsw-sample-app-deliver`, which runs
+   `Jenkinsfile.deliver`: it checks the signature again, opens a pull request in mnmsw-k8s that deploys the image digest
+   to staging, waits until staging answers with the new version, scans it with OWASP ZAP, waits for a person to approve in
+   Jenkins, then opens the pull request for production. Merging those pull requests is what deploys (Argo CD), so the
+   cluster is never touched by the pipeline itself.
+
+See the roadmap in mnmsw-k8s for the order and the reasons.
