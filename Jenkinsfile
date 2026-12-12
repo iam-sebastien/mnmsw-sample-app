@@ -13,8 +13,11 @@
 //   Scan        Trivy on the pushed image, and its SBOM          Trivy                 (big)
 //   Sign        Cosign signs the image, attests the SBOM, and    Cosign                (small)
 //               checks both again
-//
-// Still to come (own pull requests): deploy to staging; OWASP ZAP; approval and promotion through Argo CD.
+//   Deliver     with UP_TO=deliver: hands the signed image to     (no pod)
+//               the job mnmsw-sample-app-deliver, which opens
+//               the pull requests for staging and production,
+//               scans staging with OWASP ZAP and waits for an
+//               approval (Jenkinsfile.deliver)
 //
 // The source checks run on EVERY run unless the parameter SOURCE_CHECKS narrows them (none, one tool, or all, which is
 // the default). Gitleaks fails the run on any finding. Trivy and SonarQube are REPORT-ONLY for now, like the image
@@ -56,7 +59,7 @@
 
 // How far this run goes. A run that Jenkins starts before it knows the parameter gets the default: test.
 def reaches(String stageName) {
-  def order = ['test': 1, 'build': 2, 'scan': 3, 'sign': 4]
+  def order = ['test': 1, 'build': 2, 'scan': 3, 'sign': 4, 'deliver': 5]
   return order[params.UP_TO ?: 'test'] >= order[stageName]
 }
 
@@ -71,7 +74,7 @@ pipeline {
   agent none
 
   parameters {
-    choice(name: 'UP_TO', choices: ['test', 'build', 'scan', 'sign'],
+    choice(name: 'UP_TO', choices: ['test', 'build', 'scan', 'sign', 'deliver'],
            description: 'The last stage to run. Each stage after test starts a pod with its own tool image: run them one at a time the first time, with the control plane calm in between.')
     choice(name: 'SOURCE_CHECKS', choices: ['all', 'gitleaks', 'trivy', 'sonarqube', 'none'],
            description: 'Which checks of the source code run before the image is built. Trivy and SonarQube each start a pod with a big image of their own: if the control plane is not calm, run them one at a time.')
@@ -615,6 +618,19 @@ spec:
             }
           }
         }
+      }
+    }
+
+    // Starts the delivery job and does NOT wait for it: that job spends hours waiting for people (two pull requests and an
+    // approval), and this one should not hold an executor for it. The delivery job checks the signature itself, so an image
+    // this run did not sign (no key yet) is refused there, whoever starts it.
+    stage('Hand over to delivery') {
+      when { expression { reaches('deliver') && env.IMAGE_REF } }
+      steps {
+        build job: 'mnmsw-sample-app-deliver', wait: false, parameters: [
+          string(name: 'IMAGE_REF', value: env.IMAGE_REF),
+          string(name: 'IMAGE_TAG', value: env.IMAGE_TAG),
+        ]
       }
     }
   }
