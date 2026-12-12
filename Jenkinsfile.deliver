@@ -22,7 +22,13 @@
 // cannot open its pull request stops with a message instead of skipping):
 //   cosign-key       only its PUBLIC key is mounted                scripts/seal-cosign-key.sh in mnmsw-k8s
 //   registry-push    to read the image's signature from Nexus      scripts/seal-registry-push.sh in mnmsw-k8s
-//   github-promote   a fine-grained GitHub token, repo mnmsw-k8s  scripts/seal-github-promote.sh in mnmsw-k8s
+//   github-app       the credentials of a GitHub App installed on   scripts/seal-github-app.sh in mnmsw-k8s
+//                    mnmsw-k8s only: App ID, installation ID, key
+//
+// WHO OPENS THE PULL REQUESTS: a GitHub App, `<name>[bot]`, not a personal token. A personal token acts as its owner, the
+// repository's administrator, so no branch protection could tell this pipeline from the owner. The App is not an
+// administrator: it cannot bypass the protection of `main`, and it cannot approve a pull request it opened. The pod trades the
+// App's private key for an installation token that lives one hour (scripts/github-app-token.sh) just before it needs it.
 //
 // WHAT THE SCAN IS: zap-baseline.py, ZAP's passive scan. It spiders the service and looks at every response; it sends no
 // attacks, so it is safe to run against a shared environment. This service has no links to follow, so the spider sees
@@ -59,9 +65,9 @@ spec:
     fsGroup: 1000
     seccompProfile: { type: RuntimeDefault }
   volumes:
-    - name: github-promote
+    - name: github-app
       secret:
-        secretName: github-promote
+        secretName: github-app
         optional: true
         defaultMode: 0440
   containers:
@@ -84,7 +90,7 @@ spec:
         allowPrivilegeEscalation: false
         capabilities: { drop: [ALL] }
       volumeMounts:
-        - { name: github-promote, mountPath: /run/github-promote, readOnly: true }
+        - { name: github-app, mountPath: /run/github-app, readOnly: true }
 '''
 }
 
@@ -225,11 +231,14 @@ spec:
                 sh 'git clone --quiet --depth 1 --branch main "$K8S_REPO" k8s'
                 // Exit 10 = staging already runs this digest: nothing to propose. No -x: the script handles a token.
                 def rc = sh(returnStatus: true, script: '''#!/bin/sh
-                  test -r /run/github-promote/token || { echo "REFUSED: no Secret ci/github-promote. See scripts/seal-github-promote.sh in mnmsw-k8s."; exit 1; }
+                  test -r /run/github-app/private-key.pem || { echo "REFUSED: no Secret ci/github-app. See scripts/seal-github-app.sh in mnmsw-k8s."; exit 1; }
+                  TOKEN="$PWD/github-token"
+                  ./k8s/scripts/github-app-token.sh --app-dir /run/github-app --out "$TOKEN" || exit 1
                   cd k8s
-                  ./scripts/promote-image.sh --env staging --digest "$IMAGE_DIGEST" --version "$IMAGE_TAG" --open-pr --token-file /run/github-promote/token --build-url "$BUILD_URL" > ../promote.out 2>&1
+                  ./scripts/promote-image.sh --env staging --digest "$IMAGE_DIGEST" --version "$IMAGE_TAG" --open-pr --token-file "$TOKEN" --build-url "$BUILD_URL" > ../promote.out 2>&1
                   rc=$?
                   cat ../promote.out
+                  rm -f "$TOKEN"
                   exit $rc
                 ''')
                 if (rc == 0) {
@@ -239,7 +248,7 @@ spec:
                   env.STAGING_PR = ''
                   echo 'Staging already runs this digest: no pull request needed.'
                 } else {
-                  error("promote-image.sh failed with exit code ${rc}")
+                  error("The pull request step failed with exit code ${rc} (the log above says which part).")
                 }
               }
             }
@@ -250,7 +259,7 @@ spec:
             container('tools') {
               sh '''#!/bin/sh
                 if [ -n "$STAGING_PR" ]; then
-                  ./k8s/scripts/wait-for-promotion.sh --url "$STAGING_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES" --pr "$STAGING_PR" --token-file /run/github-promote/token
+                  ./k8s/scripts/wait-for-promotion.sh --url "$STAGING_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES" --pr "$STAGING_PR" --app-dir /run/github-app
                 else
                   ./k8s/scripts/wait-for-promotion.sh --url "$STAGING_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES"
                 fi
@@ -361,11 +370,14 @@ spec:
                 sh 'git clone --quiet --depth 1 --branch main "$K8S_REPO" k8s'
                 // promote-image.sh itself refuses a digest that staging does not run (exit 4).
                 def rc = sh(returnStatus: true, script: '''#!/bin/sh
-                  test -r /run/github-promote/token || { echo "REFUSED: no Secret ci/github-promote. See scripts/seal-github-promote.sh in mnmsw-k8s."; exit 1; }
+                  test -r /run/github-app/private-key.pem || { echo "REFUSED: no Secret ci/github-app. See scripts/seal-github-app.sh in mnmsw-k8s."; exit 1; }
+                  TOKEN="$PWD/github-token"
+                  ./k8s/scripts/github-app-token.sh --app-dir /run/github-app --out "$TOKEN" || exit 1
                   cd k8s
-                  ./scripts/promote-image.sh --env prod --digest "$IMAGE_DIGEST" --version "$IMAGE_TAG" --open-pr --token-file /run/github-promote/token --build-url "$BUILD_URL" --note "Approved in the Jenkins job after the ZAP scan of staging." > ../promote.out 2>&1
+                  ./scripts/promote-image.sh --env prod --digest "$IMAGE_DIGEST" --version "$IMAGE_TAG" --open-pr --token-file "$TOKEN" --build-url "$BUILD_URL" --note "Approved in the Jenkins job after the ZAP scan of staging." > ../promote.out 2>&1
                   rc=$?
                   cat ../promote.out
+                  rm -f "$TOKEN"
                   exit $rc
                 ''')
                 if (rc == 0) {
@@ -375,7 +387,7 @@ spec:
                   env.PROD_PR = ''
                   echo 'Production already runs this digest: no pull request needed.'
                 } else {
-                  error("promote-image.sh failed with exit code ${rc}")
+                  error("The pull request step failed with exit code ${rc} (the log above says which part).")
                 }
               }
             }
@@ -386,7 +398,7 @@ spec:
             container('tools') {
               sh '''#!/bin/sh
                 if [ -n "$PROD_PR" ]; then
-                  ./k8s/scripts/wait-for-promotion.sh --url "$PROD_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES" --pr "$PROD_PR" --token-file /run/github-promote/token
+                  ./k8s/scripts/wait-for-promotion.sh --url "$PROD_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES" --pr "$PROD_PR" --app-dir /run/github-app
                 else
                   ./k8s/scripts/wait-for-promotion.sh --url "$PROD_URL" --version "$IMAGE_TAG" --timeout-min "$WAIT_MINUTES"
                 fi
